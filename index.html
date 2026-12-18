@@ -489,7 +489,7 @@ const SEED=[
   {id:'ohp',name:'Military press',max:60}
 ];
 function newLift(name,max,custom){
-  return {name,max,custom:!!custom,program:'plus50',progress:{},doneDates:{},testRes:{},setDone:{},repsDone:{},wtDone:{},repAdj:{},history:[],locked:false,noPlates:false,stats:{total:0,cycles:0,best:max,last:null}};
+  return {name,max,custom:!!custom,program:'plus50',progress:{},doneDates:{},testRes:{},setDone:{},repsDone:{},wtDone:{},repAdj:{},doneMax:{},history:[],locked:false,noPlates:false,stats:{total:0,cycles:0,best:max,last:null}};
 }
 function DEFAULT(){
   const lifts={},order=[];
@@ -535,6 +535,7 @@ function applyLoaded(p){
       setDone:mapArr(L.setDone,r=>Array.isArray(r)?r.map(Boolean):[]),
       repsDone:mapArr(L.repsDone,r=>Array.isArray(r)?r.map(x=>(x==null||!isFinite(x))?null:Math.max(0,parseInt(x)||0)):[]),
       wtDone:mapArr(L.wtDone,r=>Array.isArray(r)?r.map(x=>(x==null||!isFinite(x))?null:Math.max(0,r2(+x))):[]),
+      doneMax:mapArr(L.doneMax,x=>(x==null||!isFinite(x))?null:Math.max(0,+x)),
       repAdj:mapArr(L.repAdj,x=>(x&&typeof x==='object'&&isFinite(x.from)&&isFinite(x.to))?{from:+x.from,to:+x.to,t:+x.t||Date.now()}:null),
       history,locked:!!L.locked,noPlates:!!L.noPlates,
       stats:{total:Math.max(0,parseInt(st.total)||0),cycles:Math.max(0,parseInt(st.cycles)||0),best:(parseFloat(st.best)||0)||mx,last:st.last?+st.last:null}};
@@ -544,7 +545,7 @@ function applyLoaded(p){
   ns.active = ns.lifts[p.active]?p.active:ns.order[0];
   state=ns;
 }
-function load(){ try{ const raw=localStorage.getItem(LS_KEY); if(raw) applyLoaded(JSON.parse(raw)); }catch(e){} }
+function load(){ try{ const raw=localStorage.getItem(LS_KEY); if(raw) applyLoaded(JSON.parse(raw)); }catch(e){} try{ migrateDoneMax(); }catch(e){} }
 let saveT;
 function save(){ clearTimeout(saveT); saveT=setTimeout(saveNow,120); }
 function saveNow(){ clearTimeout(saveT); try{ localStorage.setItem(LS_KEY,JSON.stringify(state)); }catch(e){} }
@@ -580,6 +581,47 @@ function fitArr(L,key,fill){
 const progArr=L=>fitArr(L,'progress',false);
 const dateArr=L=>fitArr(L,'doneDates',null);
 const testArr=L=>fitArr(L,'testRes',null);
+const doneMaxArr=L=>fitArr(L,'doneMax',null);
+// sprememba maxa zaradi Test seta v tem treningu (seti pred testom so bili narejeni s starim maxom)
+function testDelta(L,i){ const r=testArr(L)[i]; return r&&r.d?r.d*step():0; }
+// Max, iz katerega se računajo teže treninga i:
+// opravljen trening -> max, s katerim je bil narejen (se ne spreminja več);
+// odprt trening -> trenutni max (brez spremembe Test seta tega treninga).
+function wkMax(L,i){
+  if(progArr(L)[i]){ const m=doneMaxArr(L)[i]; if(m!=null) return m; }
+  return Math.max(0,r2(L.max-testDelta(L,i)));
+}
+// Za treninge, opravljene pred to posodobitvijo: max ob zaključku obnovi iz zgodovine.
+function maxAtTime(L,t){
+  let before=null;
+  L.history.forEach(h=>{ if(h.t<=t&&(!before||h.t>=before.t)) before=h; });
+  if(before) return before.max;
+  const after=L.history.filter(h=>h.t>t).sort((a,b)=>a.t-b.t);
+  for(const h of after){
+    const n=String(h.note||'');
+    if(n==='zabeleženo'||/→ enako$/.test(n)) return h.max;
+    const m=n.match(/→ ([+−-])([\d.,]+)$/);
+    if(m){ const d=parseFloat(m[2].replace(',','.')); if(isFinite(d)) return r2(h.max-(m[1]==='+'?d:-d)); }
+    break;   // ročna sprememba brez podatka o prejšnji vrednosti
+  }
+  return null;
+}
+function migrateDoneMax(){
+  Object.values(state.lifts).forEach(L=>{
+    Object.keys(state.programs).forEach(pid=>{
+      const pr=L.progress&&L.progress[pid]; if(!Array.isArray(pr)||!pr.some(Boolean)) return;
+      const cur=L.program; L.program=pid;
+      const dm=doneMaxArr(L), dates=dateArr(L), adj=adjArr(L);
+      pr.forEach((d,i)=>{
+        if(!d||dm[i]!=null) return;
+        let m=adj[i]?adj[i].from:(dates[i]?maxAtTime(L,dates[i]):null);
+        if(m==null) m=L.max;
+        dm[i]=Math.max(0,r2(m-testDelta(L,i)));
+      });
+      L.program=cur;
+    });
+  });
+}
 function setArr(L){
   const pid=L.program, W=state.programs[pid].workouts;
   if(!L.setDone) L.setDone={};
@@ -615,7 +657,7 @@ function repMaxAdjust(L,i){
   let short=false, allOver=true, any=false, fMin=Infinity;
   w.s.forEach((s,j)=>{
     const r=planReps(s); if(r==null) return;
-    const wp=calc(s[0],L.max); if(!(wp>0)) return;
+    const wp=calc(s[0],wkMax(L,i)); if(!(wp>0)) return;
     any=true;
     const a=got[j]==null?r:got[j], wa=gw[j]==null?wp:gw[j];
     const f=(wa*(a>0?(1+a/30):0.9))/(wp*(1+r/30));
@@ -662,6 +704,7 @@ function resetCycle(id){
   if(L.repsDone) L.repsDone[pid]=[];
   if(L.wtDone) L.wtDone[pid]=[];
   if(L.repAdj) L.repAdj[pid]=[];
+  if(L.doneMax) L.doneMax[pid]=[];
   L.locked=false; delete view.sel[id]; if(rest&&rest.k.startsWith(id+'|')) rest=null;
   save();
 }
@@ -817,7 +860,7 @@ function renderTrain(){
     h+='<section class="card donecard">'+I('trophy',30)+'<div><b>Cikel zaključen</b><small>Vsi treningi opravljeni · max '+fmt(L.max)+' '+u+'</small></div><button class="btn sm ok" data-act="newCycle">Nov cikel</button></section>';
   }
   // workout card
-  const w=W[sel], isDone=done[sel], ticks=sd[sel], got=repsArr(L)[sel], gw=wtArr(L)[sel], adj=adjArr(L)[sel], lastT=w.s.map(s=>s[2]).lastIndexOf('t');
+  const w=W[sel], isDone=done[sel], ticks=sd[sel], got=repsArr(L)[sel], gw=wtArr(L)[sel], adj=adjArr(L)[sel], base=wkMax(L,sel), lastT=w.s.map(s=>s[2]).lastIndexOf('t');
   const status=isDone?'<span class="wk-sub done">'+I('check',13)+'Opravljeno'+(dates[sel]?' · '+dstr(dates[sel]):'')+'</span>'
     :(sel===now?'<span class="wk-sub now">Na vrsti · '+pl(w.s.length,SETF)+'</span>':'<span class="wk-sub">'+pl(w.s.length,SETF)+'</span>');
   h+='<section class="card wk" id="wk"><div class="wk-h">'
@@ -827,7 +870,7 @@ function renderTrain(){
   w.s.forEach((s,j)=>{
     const pct=s[0], reps=s[1], t=s[2], on=isDone||ticks[j];
     // opravljen trening pokaže teže, s katerimi je bil narejen (max pred prilagoditvijo)
-    const wPlan=calc(pct,isDone&&adj?adj.from:L.max);
+    const wPlan=calc(pct,base);
     const wa=gw[j], wDiff=wa!=null&&wa!==wPlan, wt=wa==null?wPlan:wa;
     const pr=planReps(s), a=got[j], diff=pr!=null&&a!=null&&a!==pr;
     const rHTML=pr==null?'<span class="r">'+esc(reps)+'</span>'
@@ -1129,7 +1172,7 @@ function exportJSON(){
 async function importText(text){
   let p; try{ p=JSON.parse(text); if(!p||!p.lifts) throw 0; }catch(e){ toast('Napaka: datoteka ni veljaven backup.',{bad:true}); return; }
   if(!await ask({title:'Uvozim podatke?',text:'Trenutni podatki na tej napravi bodo zamenjani z uvoženimi.',ok:'Uvozi'})) return;
-  applyLoaded(p); view.sel={}; rest=null; calcT=null; saveNow(); render(); toast('Podatki obnovljeni.');
+  applyLoaded(p); try{ migrateDoneMax(); }catch(e){} view.sel={}; rest=null; calcT=null; saveNow(); render(); toast('Podatki obnovljeni.');
 }
 function importJSON(file){
   const r=new FileReader();
@@ -1142,6 +1185,7 @@ function importJSON(file){
 function setUnit(u){
   const f=u==='lb'?2.20462:1/2.20462, s=u==='kg'?2.5:5, rd=v=>Math.round((v*f)/s)*s;
   Object.values(state.lifts).forEach(l=>{ if(l.wtDone) Object.values(l.wtDone).forEach(A=>A.forEach(r=>{ if(Array.isArray(r)) r.forEach((x,k)=>{ if(x!=null) r[k]=rd(x); }); }));
+    if(l.doneMax) Object.values(l.doneMax).forEach(A=>A.forEach((x,k)=>{ if(x!=null) A[k]=rd(x); }));
     if(l.repAdj) Object.values(l.repAdj).forEach(A=>A.forEach(x=>{ if(x){ x.from=rd(x.from); x.to=rd(x.to); } }));
     l.max=rd(l.max); l.stats.best=rd(l.stats.best||0); l.history.forEach(h=>{ h.max=rd(h.max); }); });
   state.unit=u; calcT=null; save(); render();
@@ -1174,7 +1218,7 @@ const ACT={
   },
   wt(el){
     const L=al(), i=curSel(), j=+el.dataset.j; if(progArr(L)[i]) return;
-    const s=ap().workouts[i].s[j], wp=calc(s[0],L.max), row=wtArr(L)[i];
+    const s=ap().workouts[i].s[j], wp=calc(s[0],wkMax(L,i)), row=wtArr(L)[i];
     const cur=row[j]==null?wp:row[j], v=Math.max(0,r2(cur+(+el.dataset.d)*step()));
     row[j]=v===wp?null:v;
     haptic(); save(); render();
@@ -1201,8 +1245,8 @@ const ACT={
   },
   finish(){
     const L=al(), pid=L.program, i=curSel(), arr=progArr(L); if(arr[i]) return;
-    const to=repMaxAdjust(L,i), from=L.max;
-    const wasLocked=toggleDone(L,i); rest=null; delete view.sel[state.active]; haptic(25);
+    const to=repMaxAdjust(L,i), from=L.max, base=wkMax(L,i);
+    const wasLocked=toggleDone(L,i); doneMaxArr(L)[i]=base; rest=null; delete view.sel[state.active]; haptic(25);
     if(to!=null){
       const t=Date.now(), u=state.unit;
       adjArr(L)[i]={from,to,t}; L.max=to; updateBest(L);
@@ -1215,13 +1259,13 @@ const ACT={
     toast(msg,{action:'Razveljavi',fn:()=>{
       if(L.program!==pid||!progArr(L)[i]) return;
       undoRepAdj(L,pid,i);
-      toggleDone(L,i); L.locked=wasLocked; if(state.lifts[state.active]===L) view.sel[state.active]=i; save(); render();
+      toggleDone(L,i); doneMaxArr(L)[i]=null; L.locked=wasLocked; if(state.lifts[state.active]===L) view.sel[state.active]=i; save(); render();
     }});
   },
   async undone(){
     const L=al(), i=curSel();
     const rec=adjArr(L)[i];
-    if(await ask({title:'Označim kot neopravljeno?',text:'Trening '+(i+1)+' bo spet odprt.'+(rec?' Max se vrne na '+fmt(rec.from)+' '+state.unit+'.':''),ok:'Označi'})){ if(progArr(L)[i]){ undoRepAdj(L,L.program,i); toggleDone(L,i); view.sel[state.active]=i; render(); } }
+    if(await ask({title:'Označim kot neopravljeno?',text:'Trening '+(i+1)+' bo spet odprt.'+(rec?' Max se vrne na '+fmt(rec.from)+' '+state.unit+'.':''),ok:'Označi'})){ if(progArr(L)[i]){ undoRepAdj(L,L.program,i); toggleDone(L,i); doneMaxArr(L)[i]=null; view.sel[state.active]=i; render(); } }
   },
   async newCycle(){
     if(await ask({title:'Začnem nov cikel?',text:'Kljukice tega programa se ponastavijo. Max ostane '+fmt(al().max)+' '+state.unit+' in se odklene.',ok:'Nov cikel'})){ resetCycle(state.active); render(); toast('Nov cikel se začne.'); }
