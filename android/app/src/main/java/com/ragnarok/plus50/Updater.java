@@ -2,36 +2,42 @@ package com.ragnarok.plus50;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.PendingIntent;
-import android.content.pm.PackageInstaller;
+import android.app.DownloadManager;
+import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
-
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
  * Posodobitve iz GitHub Releases: najnovejša izdaja ima oznako "v<številka>" in datoteko plus50.apk.
- * Če je številka višja od trenutne versionCode, ponudi prenos in namestitev.
+ *
+ * APK se prenese s sistemskim upraviteljem prenosov v mapo Prenosi (ne v začasni predpomnilnik),
+ * zato datoteka ostane na voljo, tudi če telefon (npr. Huawei) med vpisom gesla zapre okno namestitve.
  */
 final class Updater {
     static final String LATEST_APK =
             "https://github.com/" + BuildConfig.UPDATE_REPO + "/releases/latest/download/plus50.apk";
-    private static File pendingApk;   // čaka, da uporabnik dovoli nameščanje iz te aplikacije
+    private static final String PREFS = "updater";
+    private static final long SNOOZE_MS = 3L * 24 * 60 * 60 * 1000;   // »Kasneje« = 3 dni mir za to različico
+
+    private static Uri pendingApk;     // prenesen APK, ki čaka na dovoljenje za nameščanje
 
     private Updater() { }
 
@@ -51,16 +57,18 @@ final class Updater {
                     }
                 }
                 final String url = apkUrl;
-                final String notes = rel.optString("body", "").trim();
+                final String notes = cleanNotes(rel.optString("body", ""));
                 a.runOnUiThread(() -> {
                     if (a.isFinishing()) return;
                     if (latest > BuildConfig.VERSION_CODE && url != null) {
+                        if (!manual && snoozed(a, latest)) return;
                         new AlertDialog.Builder(a)
                                 .setTitle("Nova različica 1." + latest)
-                                .setMessage("Imaš 1." + BuildConfig.VERSION_CODE + ". Podatki ostanejo shranjeni."
-                                        + (notes.isEmpty() ? "" : "\n\n" + clip(notes)))
-                                .setPositiveButton("Posodobi", (d, w) -> download(a, url))
-                                .setNegativeButton("Kasneje", null)
+                                .setMessage("Imaš " + BuildConfig.VERSION_NAME + ". Podatki ostanejo shranjeni."
+                                        + (notes.isEmpty() ? "" : "\n\n" + notes))
+                                .setPositiveButton("Posodobi", (d, w) -> download(a, url, latest))
+                                .setNegativeButton("Kasneje", (d, w) -> snooze(a, latest))
+                                .setNeutralButton("V brskalniku", (d, w) -> openInBrowser(a, url))
                                 .show();
                     } else if (manual) {
                         a.notifyWeb("Imaš najnovejšo različico (" + BuildConfig.VERSION_NAME + ").");
@@ -72,48 +80,75 @@ final class Updater {
         }).start();
     }
 
-    private static void download(MainActivity a, String url) {
+    private static void download(MainActivity a, String url, int ver) {
+        final String name = "plus50-1." + ver + ".apk";
+        final DownloadManager dm = (DownloadManager) a.getSystemService(Context.DOWNLOAD_SERVICE);
+        final long id;
+        try {
+            DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url))
+                    .setTitle("Program +50 1." + ver)
+                    .setMimeType("application/vnd.android.package-archive")
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            if (Build.VERSION.SDK_INT >= 29) {
+                r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
+            } else {
+                // Android 9 in starejši: javna mapa bi zahtevala dodatno dovoljenje
+                r.setDestinationInExternalFilesDir(a, Environment.DIRECTORY_DOWNLOADS, name);
+            }
+            id = dm.enqueue(r);
+        } catch (Exception e) {
+            showInstallError(a, "Prenosa ni bilo mogoče začeti.", url);
+            return;
+        }
+
         final AlertDialog dlg = new AlertDialog.Builder(a)
                 .setTitle("Prenašam posodobitev")
                 .setMessage("0 %")
                 .setCancelable(false)
                 .show();
-        new Thread(() -> {
-            File dir = new File(a.getCacheDir(), "updates");
-            File out = new File(dir, "plus50.apk");
-            try {
-                if (!dir.exists() && !dir.mkdirs()) throw new IOException("mkdir");
-                HttpURLConnection c = open(url);
-                long total = c.getContentLengthLong(), done = 0;
-                int lastPct = -1;
-                try (InputStream in = c.getInputStream(); FileOutputStream fo = new FileOutputStream(out)) {
-                    byte[] buf = new byte[32 * 1024];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        fo.write(buf, 0, n);
-                        done += n;
-                        if (total > 0) {
-                            int pct = (int) (done * 100 / total);
-                            if (pct != lastPct) {
-                                lastPct = pct;
-                                a.runOnUiThread(() -> dlg.setMessage(pct + " %"));
-                            }
-                        }
+        final Handler h = new Handler(Looper.getMainLooper());
+        h.post(new Runnable() {
+            @Override
+            public void run() {
+                int status = -1;
+                long done = 0, total = -1;
+                try (Cursor c = dm.query(new DownloadManager.Query().setFilterById(id))) {
+                    if (c != null && c.moveToFirst()) {
+                        status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                        done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                        total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
                     }
-                } finally {
-                    c.disconnect();
-                }
-                a.runOnUiThread(() -> { dlg.dismiss(); install(a, out); });
-            } catch (Exception e) {
-                a.runOnUiThread(() -> {
+                } catch (Exception ignored) { }
+                if (status == DownloadManager.STATUS_SUCCESSFUL) {
                     dlg.dismiss();
-                    showInstallError(a, "Prenos posodobitve ni uspel – preveri internetno povezavo.");
-                });
+                    Uri apk = dm.getUriForDownloadedFile(id);
+                    if (apk == null) { showInstallError(a, "Prenesene datoteke ni mogoče odpreti.", url); return; }
+                    readyToInstall(a, apk, name);
+                } else if (status == DownloadManager.STATUS_FAILED || status == -1) {
+                    dlg.dismiss();
+                    showInstallError(a, "Prenos posodobitve ni uspel – preveri internetno povezavo.", url);
+                } else {
+                    if (total > 0) dlg.setMessage((int) (done * 100 / total) + " %");
+                    if (!a.isFinishing()) h.postDelayed(this, 400);
+                }
             }
-        }).start();
+        });
     }
 
-    private static void install(Activity a, File apk) {
+    /** Prenos končan: povej, kje je datoteka, in odpri namestitev. */
+    private static void readyToInstall(Activity a, Uri apk, String name) {
+        if (a.isFinishing()) return;
+        new AlertDialog.Builder(a)
+                .setTitle("Posodobitev prenesena")
+                .setMessage("Datoteka " + name + " je v mapi Prenosi.\n\n"
+                        + "Tapni »Namesti«. Če telefon vpraša za geslo ali preverjanje in se okno zapre, "
+                        + "odpri aplikacijo Datoteke → Prenosi → " + name + " in namesti od tam.")
+                .setPositiveButton("Namesti", (d, w) -> install(a, apk))
+                .setNegativeButton("Zapri", null)
+                .show();
+    }
+
+    private static void install(Activity a, Uri apk) {
         if (Build.VERSION.SDK_INT >= 26 && !a.getPackageManager().canRequestPackageInstalls()) {
             pendingApk = apk;
             new AlertDialog.Builder(a)
@@ -126,65 +161,61 @@ final class Updater {
             return;
         }
         pendingApk = null;
-        installWithSession(a, apk);
-    }
-
-    /**
-     * Namestitev prek sistemskega PackageInstaller-ja: datoteka se najprej v celoti preda sistemu,
-     * zato skeniranje Play Protecta ne prekine namestitve. Rezultat pride v InstallReceiver.
-     */
-    private static void installWithSession(Activity a, File apk) {
-        PackageInstaller.Session session = null;
+        Intent i = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(apk, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
-            PackageInstaller pi = a.getPackageManager().getPackageInstaller();
-            PackageInstaller.SessionParams params =
-                    new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-            params.setAppPackageName(a.getPackageName());
-            params.setSize(apk.length());
-            int id = pi.createSession(params);
-            session = pi.openSession(id);
-            try (InputStream in = new FileInputStream(apk);
-                 OutputStream out = session.openWrite("plus50.apk", 0, apk.length())) {
-                byte[] buf = new byte[64 * 1024];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                session.fsync(out);
-            }
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT
-                    | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
-            PendingIntent cb = PendingIntent.getBroadcast(a, id,
-                    new Intent(a, InstallReceiver.class).setPackage(a.getPackageName()), flags);
-            session.commit(cb.getIntentSender());
-            session.close();
-            session = null;
-        } catch (Exception e) {
-            if (session != null) session.abandon();
-            showInstallError(a, e.getMessage());
+            a.startActivity(i);
+        } catch (ActivityNotFoundException e) {
+            showInstallError(a, "Namestitve ni bilo mogoče odpreti.", LATEST_APK);
         }
-    }
-
-    /** Namestitev ni uspela: pokaži razlog in ponudi prenos v brskalniku. */
-    static void showInstallError(Activity a, String reason) {
-        if (a == null || a.isFinishing()) return;
-        new AlertDialog.Builder(a)
-                .setTitle("Posodobitev ni uspela")
-                .setMessage((reason == null || reason.isEmpty() ? "Neznana napaka." : reason)
-                        + "\n\nNamesti najnovejšo različico ročno: tapni »Prenesi v brskalniku« in odpri preneseno datoteko."
-                        + " Če še vedno piše »Aplikacija ni nameščena«, najprej izvozi backup, staro aplikacijo odstrani in namesti novo.")
-                .setPositiveButton("Prenesi v brskalniku", (d, w) -> {
-                    try {
-                        a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(LATEST_APK)));
-                    } catch (Exception ignored) { }
-                })
-                .setNegativeButton("Zapri", null)
-                .show();
     }
 
     /** Ko se uporabnik vrne iz nastavitev z dovoljenjem, namestitev nadaljuj. */
     static void resumePendingInstall(Activity a) {
-        if (pendingApk == null || !pendingApk.exists()) return;
+        if (pendingApk == null) return;
         if (Build.VERSION.SDK_INT >= 26 && !a.getPackageManager().canRequestPackageInstalls()) return;
         install(a, pendingApk);
+    }
+
+    /** Posodobitev ni uspela: pokaži razlog in ponudi prenos v brskalniku. */
+    static void showInstallError(Activity a, String reason, String url) {
+        if (a == null || a.isFinishing()) return;
+        new AlertDialog.Builder(a)
+                .setTitle("Posodobitev ni uspela")
+                .setMessage(reason + "\n\nNamesti ročno: tapni »V brskalniku«, nato odpri Datoteke → Prenosi → plus50.apk.")
+                .setPositiveButton("V brskalniku", (d, w) -> openInBrowser(a, url))
+                .setNegativeButton("Zapri", null)
+                .show();
+    }
+
+    private static void openInBrowser(Activity a, String url) {
+        try {
+            a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url == null ? LATEST_APK : url)));
+        } catch (Exception ignored) { }
+    }
+
+    private static boolean snoozed(Context c, int ver) {
+        SharedPreferences p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return p.getInt("snoozeVer", 0) == ver && System.currentTimeMillis() - p.getLong("snoozeAt", 0) < SNOOZE_MS;
+    }
+
+    private static void snooze(Context c, int ver) {
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putInt("snoozeVer", ver).putLong("snoozeAt", System.currentTimeMillis()).apply();
+    }
+
+    /** Opis izdaje brez tehnične vrstice »Merge pull request …«. */
+    private static String cleanNotes(String body) {
+        StringBuilder sb = new StringBuilder();
+        for (String line : body.split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty() || t.startsWith("Merge pull request")) continue;
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(t);
+        }
+        String s = sb.toString();
+        return s.length() > 400 ? s.substring(0, 400) + "…" : s;
     }
 
     private static int parseVersion(String tag) {
@@ -192,8 +223,6 @@ final class Updater {
         if (digits.isEmpty()) return 0;
         try { return Integer.parseInt(digits); } catch (NumberFormatException e) { return 0; }
     }
-
-    private static String clip(String s) { return s.length() > 400 ? s.substring(0, 400) + "…" : s; }
 
     private static HttpURLConnection open(String url) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
